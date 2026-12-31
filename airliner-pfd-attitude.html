@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Airliner PFD - Attitude Indicator</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  body {
+    background-color: #0d1117;
+    color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 100dvh;
+    padding: 12px;
+    overflow: hidden;
+  }
+  header {
+    width: 100%;
+    max-width: 480px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 8px;
+  }
+  header h1 {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: #58a6ff;
+  }
+  .status-badge {
+    font-size: 12px;
+    padding: 3px 8px;
+    border-radius: 12px;
+    background: #21262d;
+    border: 1px solid #30363d;
+    color: #8b949e;
+  }
+  .status-badge.active {
+    background: #122d1b;
+    border-color: #2ea043;
+    color: #3fb950;
+  }
+  .pfd-container {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    aspect-ratio: 1 / 1;
+    background: #000;
+    border: 4px solid #2b313a;
+    border-radius: 20px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.8), inset 0 0 15px rgba(0,0,0,0.9);
+    overflow: hidden;
+    touch-action: none;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .readout-bar {
+    width: 100%;
+    max-width: 420px;
+    display: flex;
+    justify-content: space-around;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 12px;
+    padding: 8px;
+    font-family: "SF Mono", "Roboto Mono", monospace;
+    font-size: 14px;
+  }
+  .readout-item span {
+    color: #8b949e;
+    font-size: 11px;
+    display: block;
+  }
+  .readout-item strong {
+    color: #3fb950;
+    font-size: 16px;
+  }
+  .controls {
+    width: 100%;
+    max-width: 420px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  button {
+    appearance: none;
+    border: 1px solid #30363d;
+    background: #21262d;
+    color: #e6edf3;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 12px 10px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background 0.15s, transform 0.05s;
+  }
+  button:active {
+    transform: scale(0.98);
+  }
+  button.primary {
+    grid-column: span 2;
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #ffffff;
+  }
+  button.primary.active {
+    background: #238636;
+    border-color: #2ea043;
+  }
+  .hint {
+    font-size: 11px;
+    color: #8b949e;
+    text-align: center;
+    line-height: 1.4;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>AIRLINER PFD // ATTITUDE</h1>
+  <div id="sensorStatus" class="status-badge">MANUAL / TOUCH</div>
+</header>
+
+<div class="pfd-container" id="pfdBox">
+  <canvas id="pfdCanvas"></canvas>
+</div>
+
+<div class="readout-bar">
+  <div class="readout-item">
+    <span>PITCH</span>
+    <strong id="pitchVal">+0.0°</strong>
+  </div>
+  <div class="readout-item">
+    <span>ROLL (BANK)</span>
+    <strong id="rollVal">0.0°</strong>
+  </div>
+  <div class="readout-item">
+    <span>MODE</span>
+    <strong id="modeVal">TOUCH</strong>
+  </div>
+</div>
+
+<div class="controls">
+  <button id="btnSensor" class="primary">📱 スマホ傾きセンサー連動を開始</button>
+  <button id="btnCalibrate">🎯 現在の角度を水平にセット</button>
+  <button id="btnReset">🔄 水平リセット (0°)</button>
+</div>
+
+<p class="hint">
+  ※iPhone (Safari) はボタンを押して「許可」を選ぶと端末の傾きで動きます。<br>
+  センサー未使用時は、計器画面を直接ドラッグして傾けられます。
+</p>
+
+<script>
+  const canvas = document.getElementById('pfdCanvas');
+  const ctx = canvas.getContext('2d');
+  const pfdBox = document.getElementById('pfdBox');
+
+  const btnSensor = document.getElementById('btnSensor');
+  const btnCalibrate = document.getElementById('btnCalibrate');
+  const btnReset = document.getElementById('btnReset');
+  const sensorStatus = document.getElementById('sensorStatus');
+  const pitchVal = document.getElementById('pitchVal');
+  const rollVal = document.getElementById('rollVal');
+  const modeVal = document.getElementById('modeVal');
+
+  let pitch = 0; // degrees (-90 to +90)
+  let roll = 0;  // degrees (-180 to +180)
+
+  let rawBeta = 0;
+  let rawGamma = 0;
+  let baseBeta = 45; // default comfortable holding angle
+  let baseGamma = 0;
+  let sensorActive = false;
+
+  // High-DPI Canvas setup
+  function resizeCanvas() {
+    const rect = pfdBox.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // Touch / Mouse drag fallback
+  let isDragging = false;
+  let lastX = 0;
+  let lastY = 0;
+
+  pfdBox.addEventListener('pointerdown', (e) => {
+    if (sensorActive) return;
+    isDragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    pfdBox.setPointerCapture(e.pointerId);
+  });
+
+  pfdBox.addEventListener('pointermove', (e) => {
+    if (!isDragging || sensorActive) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+
+    roll = Math.max(-180, Math.min(180, roll + dx * 0.4));
+    pitch = Math.max(-85, Math.min(85, pitch + dy * 0.35));
+  });
+
+  pfdBox.addEventListener('pointerup', () => {
+    isDragging = false;
+  });
+
+  // Device Orientation handling
+  function handleOrientation(event) {
+    if (!sensorActive) return;
+    const beta = event.beta;   // front-to-back tilt (-180 to 180)
+    const gamma = event.gamma; // left-to-right tilt (-90 to 90)
+    if (beta === null || gamma === null) return;
+
+    rawBeta = beta;
+    rawGamma = gamma;
+
+    const screenAngle = (window.screen && window.screen.orientation && window.screen.orientation.angle) || window.orientation || 0;
+
+    let adjPitch = 0;
+    let adjRoll = 0;
+
+    if (screenAngle === 90) {
+      adjPitch = -(rawGamma - baseGamma);
+      adjRoll = -(rawBeta - baseBeta);
+    } else if (screenAngle === -90 || screenAngle === 270) {
+      adjPitch = (rawGamma - baseGamma);
+      adjRoll = (rawBeta - baseBeta);
+    } else {
+      // Portrait default
+      adjPitch = (rawBeta - baseBeta);
+      adjRoll = -(rawGamma - baseGamma);
+    }
+
+    // Smooth low-pass filter
+    pitch += (Math.max(-85, Math.min(85, adjPitch)) - pitch) * 0.25;
+    roll += (Math.max(-180, Math.min(180, adjRoll)) - roll) * 0.25;
+  }
+
+  btnSensor.addEventListener('click', async () => {
+    if (sensorActive) {
+      sensorActive = false;
+      window.removeEventListener('deviceorientation', handleOrientation);
+      btnSensor.textContent = '📱 スマホ傾きセンサー連動を開始';
+      btnSensor.classList.remove('active');
+      sensorStatus.textContent = 'MANUAL / TOUCH';
+      sensorStatus.classList.remove('active');
+      modeVal.textContent = 'TOUCH';
+      return;
+    }
+
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        const permission = await DeviceOrientationEvent.requestPermission();
+        if (permission !== 'granted') {
+          alert('センサーへのアクセスが拒否されました。ブラウザの設定から「動作と方向へのアクセス」を許可してください。');
+          return;
+        }
+      }
+
+      if (!('DeviceOrientationEvent' in window)) {
+        alert('この端末またはブラウザは傾きセンサーに対応していません。画面をドラッグして操作してください。');
+        return;
+      }
+
+      sensorActive = true;
+      window.addEventListener('deviceorientation', handleOrientation);
+      // Auto-calibrate once first reading arrives
+      setTimeout(() => {
+        baseBeta = rawBeta;
+        baseGamma = rawGamma;
+      }, 150);
+
+      btnSensor.textContent = '⏹ センサー連動を停止（手動に戻す）';
+      btnSensor.classList.add('active');
+      sensorStatus.textContent = 'GYRO ACTIVE';
+      sensorStatus.classList.add('active');
+      modeVal.textContent = 'GYRO';
+    } catch (err) {
+      alert('センサーの起動に失敗しました: ' + err.message);
+    }
+  });
+
+  btnCalibrate.addEventListener('click', () => {
+    baseBeta = rawBeta;
+    baseGamma = rawGamma;
+    pitch = 0;
+    roll = 0;
+  });
+
+  btnReset.addEventListener('click', () => {
+    if (sensorActive) {
+      baseBeta = rawBeta;
+      baseGamma = rawGamma;
+    }
+    pitch = 0;
+    roll = 0;
+  });
+
+  function drawPFD() {
+    const w = pfdBox.clientWidth;
+    const h = pfdBox.clientHeight;
+    const cx = w / 2;
+    const cy = h / 2;
+    const pxPerDeg = h / 52; // visible vertical FOV approx 52 degrees
+
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Rotating Sky, Ground & Pitch Ladder
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate((roll * Math.PI) / 180);
+
+    const pitchOffset = pitch * pxPerDeg;
+    const diag = Math.hypot(w, h) * 1.6;
+
+    // Sky (Boeing/Airbus cyan-blue)
+    ctx.fillStyle = '#0073cf';
+    ctx.fillRect(-diag, -diag + pitchOffset, diag * 2, diag);
+
+    // Ground (Boeing/Airbus warm brown)
+    ctx.fillStyle = '#8b4513';
+    ctx.fillRect(-diag, pitchOffset, diag * 2, diag);
+
+    // Horizon Line
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(-diag, pitchOffset);
+    ctx.lineTo(diag, pitchOffset);
+    ctx.stroke();
+
+    // Pitch Ladder (-40 to +40 in 2.5 deg steps)
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 12px "SF Mono", "Roboto Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let deg = -50; deg <= 50; deg += 2.5) {
+      if (deg === 0) continue;
+      const y = pitchOffset - deg * pxPerDeg;
+      if (Math.abs(y) > h * 0.44) continue;
+
+      let halfLen = 14;
+      let showText = false;
+      if (deg % 10 === 0) {
+        halfLen = 44;
+        showText = true;
+      } else if (deg % 5 === 0) {
+        halfLen = 26;
+      }
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = deg % 10 === 0 ? 2 : 1.5;
+      ctx.beginPath();
+      if (deg < 0) {
+        ctx.setLineDash([5, 4]);
+      } else {
+        ctx.setLineDash([]);
+      }
+      ctx.moveTo(-halfLen, y);
+      ctx.lineTo(halfLen, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      if (showText) {
+        const label = Math.abs(deg).toString();
+        ctx.fillText(label, -halfLen - 16, y);
+        ctx.fillText(label, halfLen + 16, y);
+      }
+    }
+
+    // Bank Pointer Triangle (rotates with sky)
+    const bankRadius = Math.min(w, h) * 0.41;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(0, -bankRadius + 2);
+    ctx.lineTo(-8, -bankRadius + 15);
+    ctx.lineTo(8, -bankRadius + 15);
+    ctx.closePath();
+    ctx.fill();
+
+    // Slip/Skid Trapezoid under bank pointer
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(-8, -bankRadius + 18, 16, 5);
+
+    ctx.restore();
+
+    // 2. Fixed Top Bank Angle Scale Arc
+    ctx.save();
+    ctx.translate(cx, cy);
+    const bankRadiusFixed = Math.min(w, h) * 0.41;
+    const bankTicks = [0, 10, 20, 30, 45, 60];
+
+    bankTicks.forEach(angle => {
+      [-angle, angle].forEach((a, idx) => {
+        if (angle === 0 && idx === 1) return;
+        ctx.save();
+        ctx.rotate((a * Math.PI) / 180);
+        if (angle === 0) {
+          // Fixed Top White Index Triangle
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.moveTo(0, -bankRadiusFixed);
+          ctx.lineTo(-8, -bankRadiusFixed - 13);
+          ctx.lineTo(8, -bankRadiusFixed - 13);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          const tickLen = (angle === 30 || angle === 60) ? 13 : 8;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = (angle === 30 || angle === 45 || angle === 60) ? 2.2 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(0, -bankRadiusFixed);
+          ctx.lineTo(0, -bankRadiusFixed - tickLen);
+          ctx.stroke();
+        }
+        ctx.restore();
+      });
+    });
+    ctx.restore();
+
+    // 3. Fixed Center Aircraft Symbol (Boeing Style)
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Center square
+    ctx.fillStyle = '#000000';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.2;
+    ctx.fillRect(-5, -5, 10, 10);
+    ctx.strokeRect(-5, -5, 10, 10);
+
+    // Left Wing
+    ctx.beginPath();
+    ctx.moveTo(-78, -3);
+    ctx.lineTo(-34, -3);
+    ctx.lineTo(-34, 10);
+    ctx.lineTo(-42, 10);
+    ctx.lineTo(-42, 3);
+    ctx.lineTo(-78, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Right Wing
+    ctx.beginPath();
+    ctx.moveTo(78, -3);
+    ctx.lineTo(34, -3);
+    ctx.lineTo(34, 10);
+    ctx.lineTo(42, 10);
+    ctx.lineTo(42, 3);
+    ctx.lineTo(78, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Update numeric readouts
+    const pSign = pitch >= 0 ? '+' : '';
+    pitchVal.textContent = `${pSign}${pitch.toFixed(1)}°`;
+    rollVal.textContent = `${roll.toFixed(1)}°`;
+
+    requestAnimationFrame(drawPFD);
+  }
+
+  requestAnimationFrame(drawPFD);
+</script>
+</body>
+</html>
